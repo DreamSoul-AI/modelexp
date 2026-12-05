@@ -1,0 +1,472 @@
+"""Import Feishu data and preview or apply updates from the SQLite model library."""
+
+import argparse
+from contextlib import closing
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from feishu_base import FeishuBase
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TABLES = {'publishers': '发布方表', 'channels': '渠道表', 'models': '模型表'}
+FIELDS = {
+    'publishers': {'name': '名称', 'url': '链接'},
+    'channels': {'name': '名称', 'url': '链接', 'channel_types': '性质', 'collection_targets': '采集对象'},
+    'models': {
+        'name': '名称', 'version': '版本', 'publisher_id': '发布方', 'channels': '渠道',
+        'parents': '主模型', 'variant_type': '变体类型', 'input_modalities': '输入',
+        'output_modalities': '输出', 'runtimes': '运行框架', 'scale': '规模',
+        'precisions': '精度', 'task_types': '任务类型', 'license': '开放与许可',
+        'url': '链接', 'description': '简介', 'limitations': '限制或缺失',
+    },
+}
+MULTI = {'channel_types', 'collection_targets', 'input_modalities', 'output_modalities',
+         'runtimes', 'precisions', 'task_types'}
+SINGLE = {'variant_type', 'license'}
+LINKS = {'publisher_id': 'publishers', 'channels': 'channels', 'parents': 'models'}
+RELATIONS = {'channels': ('model_channels', 'channel_id'),
+             'parents': ('model_parents', 'parent_model_id')}
+
+
+@dataclass
+class Record:
+    id: int | str
+    values: dict
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def link_text(value):
+    match = re.fullmatch(r'\[(.*)]\((.*)\)', value)
+    return match[2] if match and match[1] == match[2] else value
+
+
+def text_value(column, value):
+    if value is None or value == '':
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f'{column} 应为文本。')
+    if column in ('name', 'version'):
+        return value.strip() or None
+    return link_text(value) if column == 'url' else value
+
+
+def strings(value):
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError('多选字段应为字符串数组。')
+    return sorted(set(value))
+
+
+def key_for(table, values):
+    key = [values['name']]
+    if table == 'models':
+        key.append(values['version'])
+    if not all(key):
+        raise ValueError(f'{TABLES[table]} 存在缺少名称或版本的记录。')
+    return dump(key)
+
+
+def store_record(records, table, record):
+    key = key_for(table, record.values)
+    if key in records[table]:
+        raise ValueError(f'{TABLES[table]} 存在重复记录 {key}。')
+    records[table][key] = record
+    return key
+
+
+@dataclass
+class Snapshot:
+    tables: dict
+    fields: dict
+    records: dict
+
+
+def find_tables(client):
+    listed = client.tables()
+    result = {}
+    for table, name in TABLES.items():
+        matches = [item for item in listed if item['name'] == name]
+        if len(matches) != 1:
+            raise ValueError(f'飞书中应有且只有一张{name}。')
+        result[table] = matches[0]
+    return result
+
+
+def verify_revisions(client, tables):
+    last = find_tables(client)
+    if any((info['id'], info['rev']) != (last[table]['id'], last[table]['rev'])
+           for table, info in tables.items()):
+        raise ValueError('三张飞书表在读取期间发生变更，请重新运行。')
+
+
+def field_map(client, table, tables):
+    by_name = {field['name']: field for field in client.fields(tables[table]['id'])}
+    result = {}
+    for column, name in FIELDS[table].items():
+        field = by_name.get(name)
+        select = column in MULTI or column in SINGLE
+        expected_type = 'link' if column in LINKS else 'select' if select else 'text'
+        if not field or field['type'] != expected_type:
+            raise ValueError(f'{TABLES[table]} 的「{name}」缺失或类型变化。')
+        if select and field['multiple'] != (column in MULTI):
+            raise ValueError(f'{TABLES[table]} 的「{name}」单选或多选设定变化。')
+        if column in LINKS and field['link_table'] != tables[LINKS[column]]['id']:
+            raise ValueError(f'{TABLES[table]} 的「{name}」指向了其他表。')
+        result[column] = field
+    return result
+
+
+def remote_values(table, row):
+    values = {}
+    for column, field in FIELDS[table].items():
+        value = row.get(field)
+        if column in LINKS:
+            values[column] = sorted({link['id'] for link in (value or [])})
+        elif column in MULTI:
+            values[column] = strings(value or [])
+        elif column in SINGLE:
+            options = strings(value or [])
+            if len(options) > 1:
+                raise ValueError(f'「{field}」含有多个单选值。')
+            values[column] = options[0] if options else None
+        else:
+            values[column] = text_value(column, value)
+    return values
+
+
+def remote_snapshot(client):
+    tables = find_tables(client)
+    fields = {table: field_map(client, table, tables) for table in TABLES}
+    records = {table: {} for table in TABLES}
+    keys_by_id = {table: {} for table in TABLES}
+    for table, info in tables.items():
+        for row in client.records(info['id'], info['rev'], fields[table].values()):
+            record_id = row['record_id']
+            if record_id in keys_by_id[table]:
+                raise ValueError(f'{TABLES[table]} 分页产生了重复记录 ID。')
+            record = Record(record_id, remote_values(table, row))
+            keys_by_id[table][record_id] = store_record(records, table, record)
+        if len(records[table]) != info['records_count']:
+            raise ValueError(f'{TABLES[table]} 的读取数量与飞书表信息不符。')
+    verify_revisions(client, tables)
+    for record in records['models'].values():
+        for column, table in LINKS.items():
+            targets = record.values[column]
+            if column == 'publisher_id' and len(targets) > 1:
+                raise ValueError(f'飞书模型 {record.id} 关联了多个发布方。')
+            try:
+                record.values[column] = sorted(keys_by_id[table][target] for target in targets)
+            except KeyError as error:
+                raise ValueError(f'飞书模型 {record.id} 有无法解析的「{FIELDS["models"][column]}」。') from error
+    return Snapshot(tables, fields, records)
+
+
+def local_records(db):
+    results = {table: {} for table in TABLES}
+    ids = {table: {} for table in TABLES}
+    for table in TABLES:
+        for row in db.execute(f'SELECT * FROM {table}'):
+            values = {column: (strings(json.loads(row[column])) if row[column] else [])
+                      if column in MULTI else text_value(column, row[column])
+                      for column in FIELDS[table] if column not in LINKS}
+            if table == 'models':
+                publisher_id = row['publisher_id']
+                values['publisher_id'] = [ids['publishers'][publisher_id]] if publisher_id is not None else []
+                values.update({column: [] for column in RELATIONS})
+            ids[table][row['id']] = store_record(results, table, Record(row['id'], values))
+    for column, (relation, target_id) in RELATIONS.items():
+        for model_id, target in db.execute(f'SELECT model_id, {target_id} FROM {relation}'):
+            model = results['models'][ids['models'][model_id]]
+            model.values[column].append(ids[LINKS[column]][target])
+        for model in results['models'].values():
+            model.values[column].sort()
+    return results
+
+
+def get_state(db, token, snapshot):
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE name = 'feishu_sync_state'").fetchone()
+    state = {table: {} for table in TABLES}
+    if exists:
+        for row in db.execute('SELECT * FROM feishu_sync_state'):
+            table = row['local_table']
+            if row['base_token'] != token or row['table_id'] != snapshot.tables[table]['id']:
+                raise ValueError('本地库的飞书同步记录属于其他 Base 或旧表。请核对数据库和目标。')
+            state[table][row['local_id']] = row
+    return state
+
+
+def save_state(db, token, snapshot, local, state):
+    db.execute('''CREATE TABLE IF NOT EXISTS feishu_sync_state (
+        local_table TEXT NOT NULL, local_id INTEGER NOT NULL, business_key TEXT NOT NULL,
+        base_token TEXT NOT NULL, table_id TEXT NOT NULL, record_id TEXT NOT NULL,
+        baseline TEXT NOT NULL, PRIMARY KEY (local_table, local_id),
+        UNIQUE (table_id, record_id)
+    )''')
+    for table, records in local.items():
+        for key, record in records.items():
+            remote = snapshot.records[table].get(key)
+            previous = state[table].get(record.id)
+            if not remote or (previous and not same_identity(previous, key, remote)):
+                continue
+            baseline = json.loads(previous['baseline']) if previous else {}
+            baseline.update({field: value for field, value in record.values.items()
+                             if value == remote.values[field]})
+            db.execute('''INSERT INTO feishu_sync_state VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (local_table, local_id) DO UPDATE SET baseline = excluded.baseline''',
+                       (table, record.id, key, token, snapshot.tables[table]['id'], remote.id, dump(baseline)))
+
+
+def same_identity(previous, key, remote):
+    return previous['business_key'] == key and remote and previous['record_id'] == remote.id
+
+
+def import_records(db, client, snapshot):
+    before = local_records(db)
+    state = get_state(db, client.token, snapshot)
+    detached = identity_conflicts(before, state, snapshot)
+    if detached:
+        raise ValueError(f'导入已停止，请先核对这些变更的记录标识。{dump(detached)}')
+    counts = {table: {'added': 0, 'different': 0} for table in TABLES}
+    ids = {table: {key: row.id for key, row in before[table].items()} for table in TABLES}
+    differing = []
+    for table in TABLES:
+        for key, remote in snapshot.records[table].items():
+            existing = before[table].get(key)
+            if existing:
+                if existing.values != remote.values:
+                    counts[table]['different'] += 1
+                    changed = [col for col in existing.values if existing.values[col] != remote.values[col]]
+                    differing.append({'table': table, 'key': json.loads(key), 'fields': changed})
+                continue
+            data = {col: (dump(value) if value else None) if col in MULTI else value
+                    for col, value in remote.values.items() if col not in LINKS}
+            if table == 'models' and remote.values['publisher_id']:
+                data['publisher_id'] = ids['publishers'][remote.values['publisher_id'][0]]
+            placeholders = ', '.join('?' for _ in data)
+            sql = f'INSERT INTO {table} ({", ".join(data)}) VALUES ({placeholders})'
+            ids[table][key] = db.execute(sql, list(data.values())).lastrowid
+            counts[table]['added'] += 1
+    for key, remote in snapshot.records['models'].items():
+        if key in before['models']:
+            continue
+        for column, (relation, _) in RELATIONS.items():
+            db.executemany(f'INSERT INTO {relation} VALUES (?, ?)',
+                           ((ids['models'][key], ids[LINKS[column]][target])
+                            for target in remote.values[column]))
+    save_state(db, client.token, snapshot, local_records(db), state)
+    return {'counts': counts, 'different_records': differing}
+
+
+def identity_conflicts(local, state, snapshot):
+    conflicts = []
+    for table, records in local.items():
+        known_ids = {row['record_id']: local_id for local_id, row in state[table].items()}
+        for key, record in records.items():
+            remote = snapshot.records[table].get(key)
+            previous = state[table].get(record.id)
+            if (previous and not same_identity(previous, key, remote)) or (
+                    remote and known_ids.get(remote.id, record.id) != record.id):
+                conflicts.append({'table': table, 'key': json.loads(key), 'reason': '记录身份或业务主键变化'})
+    return conflicts
+
+
+def build_plan(local, state, snapshot, token):
+    creates, updates, conflicts = [], [], []
+    detached = identity_conflicts(local, state, snapshot)
+    detached_keys = {(item['table'], dump(item['key'])) for item in detached}
+    for table, records in local.items():
+        for key, record in sorted(records.items()):
+            if (table, key) in detached_keys:
+                continue
+            remote = snapshot.records[table].get(key)
+            if not remote:
+                creates.append({'table': table, 'key': key, 'values': record.values})
+                continue
+            previous = state[table].get(record.id)
+            baseline = json.loads(previous['baseline']) if previous else {}
+            before, after = {}, {}
+            for field, value in record.values.items():
+                current = remote.values[field]
+                if value == current or (field in baseline and value == baseline[field]):
+                    continue
+                if (field in baseline and current == baseline[field]) or (field not in baseline and not current):
+                    before[field], after[field] = current, value
+                elif field in baseline or value:
+                    conflicts.append({'table': table, 'key': key, 'field': field,
+                                      'local': value, 'feishu': current})
+            if after:
+                updates.append({'table': table, 'key': key, 'id': remote.id, 'before': before, 'values': after})
+    report = {
+        'base': token,
+        'tables': {table: {'id': info['id'], 'revision': info['rev']}
+                   for table, info in snapshot.tables.items()},
+        'create': creates, 'update': updates, 'conflicts': conflicts, 'blocked': detached,
+    }
+    report['plan'] = hashlib.sha256(dump(report).encode()).hexdigest()
+    return report
+
+
+def validate_changes(plan, snapshot):
+    possible_keys = {table: set(rows) for table, rows in snapshot.records.items()}
+    for change in plan['create']:
+        possible_keys[change['table']].add(change['key'])
+    for change in plan['create'] + plan['update']:
+        table = change['table']
+        for column, value in change['values'].items():
+            if column in LINKS and not set(value) <= possible_keys[LINKS[column]]:
+                raise ValueError(f'{change["key"]} 的「{FIELDS[table][column]}」找不到飞书目标。')
+            if value and (column in MULTI or column in SINGLE):
+                choices = {option['name'] for option in snapshot.fields[table][column]['options']}
+                values = {value} if column in SINGLE else set(value)
+                if not values <= choices:
+                    raise ValueError(f'{change["key"]} 的「{FIELDS[table][column]}」有未知选项。')
+
+
+def write_values(snapshot, table, values):
+    result = {}
+    for column, value in values.items():
+        if column in LINKS:
+            target_table = snapshot.records[LINKS[column]]
+            value = [{'id': target_table[key].id} for key in value]
+        elif column in SINGLE:
+            value = [value] if value else []
+        result[snapshot.fields[table][column]['id']] = value
+    return result
+
+
+def chunks(items):
+    for start in range(0, len(items), 100):
+        yield items[start:start + 100]
+
+
+def check_record(snapshot, change, expected):
+    row = snapshot.records[change['table']].get(change['key'])
+    if (not row or row.id != change.get('id', row.id)
+            or any(row.values[column] != value for column, value in expected.items())):
+        raise ValueError(f'飞书记录 {change["key"]} 与预期不同，请重新预览后处理。')
+    return row
+
+
+def verify_fields(before, after):
+    if before.fields != after.fields or any(before.tables[table]['id'] != after.tables[table]['id']
+                                             for table in TABLES):
+        raise ValueError('飞书表或字段在写回期间有变更，请重新预览。')
+
+
+def push(client, snapshot, plan):
+    validate_changes(plan, snapshot)
+    if plan['blocked']:
+        raise ValueError('预览含有记录身份冲突，请先处理 blocked 项。')
+    if plan['create']:
+        verify_revisions(client, snapshot.tables)
+    for table in TABLES:
+        rows = [write_values(snapshot, table, {column: value for column, value in item['values'].items()
+                                             if column not in LINKS and value is not None})
+                for item in plan['create'] if item['table'] == table]
+        for batch in chunks(rows):
+            client.create(snapshot.tables[table]['id'], batch)
+
+    if plan['create']:
+        refreshed = remote_snapshot(client)
+        verify_fields(snapshot, refreshed)
+        snapshot = refreshed
+    updates = list(plan['update'])
+    for item in plan['create']:
+        initial = {column: value for column, value in item['values'].items()
+                   if column not in LINKS and value is not None}
+        links = {column: value for column, value in item['values'].items() if column in LINKS and value}
+        row = check_record(snapshot, item, initial | {column: [] for column in links})
+        if links:
+            updates.append(item | {'id': row.id, 'before': {column: [] for column in links}, 'values': links})
+
+    for item in updates:
+        check_record(snapshot, item, item['before'])
+    if updates:
+        verify_revisions(client, snapshot.tables)
+    for table in TABLES:
+        patches = [(item['id'], write_values(snapshot, table, item['values']))
+                   for item in updates if item['table'] == table]
+        for batch in chunks(patches):
+            client.update(snapshot.tables[table]['id'], dict(batch))
+    if updates:
+        refreshed = remote_snapshot(client)
+        verify_fields(snapshot, refreshed)
+        snapshot = refreshed
+        for item in updates:
+            check_record(snapshot, item, item['values'])
+    return snapshot
+
+
+def open_database(path, mode):
+    db = sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys = ON')
+    return db
+
+
+def run(args, client, db_path):
+    snapshot = remote_snapshot(client)
+    if args.action == 'import' and args.dry_run:
+        with closing(open_database(db_path, 'ro')) as source, closing(sqlite3.connect(':memory:')) as copy:
+            source.backup(copy)
+            copy.row_factory = sqlite3.Row
+            copy.execute('PRAGMA foreign_keys = ON')
+            return import_records(copy, client, snapshot)
+
+    mode = 'ro' if args.action == 'preview' else 'rw'
+    with closing(open_database(db_path, mode)) as db, db:
+        db.execute('BEGIN' if mode == 'ro' else 'BEGIN IMMEDIATE')
+        if args.action == 'import':
+            return import_records(db, client, snapshot)
+        local = local_records(db)
+        state = get_state(db, client.token, snapshot)
+        plan = build_plan(local, state, snapshot, client.token)
+        if args.action == 'preview':
+            validate_changes(plan, snapshot)
+            return plan
+        if args.plan != plan['plan']:
+            raise ValueError('SQLite 或飞书数据已变更，请重新预览并核对计划。')
+        snapshot = push(client, snapshot, plan)
+        save_state(db, client.token, snapshot, local, state)
+        return {'applied': True, 'created': len(plan['create']), 'updated': len(plan['update']),
+                'skipped_conflicts': plan['conflicts']}
+
+
+def main():
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', type=Path, required=True, help='现有 SQLite 数据库文件')
+    parser.add_argument('--base', required=True, help='飞书多维表格链接或 Base token')
+    commands = parser.add_subparsers(dest='action', required=True)
+    import_cmd = commands.add_parser('import', help='导入飞书已有记录')
+    import_cmd.add_argument('--dry-run', action='store_true', help='在内存副本中试导入')
+    commands.add_parser('preview', help='预览 SQLite 到飞书的变更')
+    commands.add_parser('push', help='执行已审阅的写回计划').add_argument('--plan', required=True)
+    args = parser.parse_args()
+    try:
+        path = args.db.resolve(strict=True)
+        work_root = ROOT / '.tmp'
+        work_root.mkdir(exist_ok=True)
+        with TemporaryDirectory(prefix='model-sync-', dir=work_root) as temp:
+            client = FeishuBase(args.base, Path(temp))
+            result = run(args, client, path)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

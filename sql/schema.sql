@@ -1,0 +1,55 @@
+PRAGMA foreign_keys = ON;
+
+BEGIN IMMEDIATE;
+
+CREATE TABLE IF NOT EXISTS publishers (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0),
+    url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (length(trim(name)) > 0),
+    url TEXT,
+    channel_types TEXT,
+    collection_targets TEXT
+);
+
+CREATE TABLE IF NOT EXISTS models (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+    version TEXT NOT NULL CHECK (length(trim(version)) > 0),
+    publisher_id INTEGER REFERENCES publishers (id),
+    variant_type TEXT,
+    input_modalities TEXT,
+    output_modalities TEXT,
+    runtimes TEXT,
+    scale TEXT,
+    precisions TEXT,
+    task_types TEXT,
+    license TEXT,
+    url TEXT,
+    description TEXT,
+    limitations TEXT,
+    UNIQUE (name, version)
+);
+
+CREATE TABLE IF NOT EXISTS model_channels (
+    model_id INTEGER NOT NULL REFERENCES models (id),
+    channel_id INTEGER NOT NULL REFERENCES channels (id),
+    PRIMARY KEY (model_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS model_parents (
+    model_id INTEGER NOT NULL REFERENCES models (id),
+    parent_model_id INTEGER NOT NULL REFERENCES models (id),
+    PRIMARY KEY (model_id, parent_model_id),
+    CHECK (model_id <> parent_model_id)
+);
+
+CREATE INDEX IF NOT EXISTS models_by_publisher ON models (publisher_id);
+CREATE INDEX IF NOT EXISTS model_channels_by_channel ON model_channels (channel_id);
+CREATE INDEX IF NOT EXISTS model_parents_by_parent ON model_parents (parent_model_id);
+
+COMMIT;

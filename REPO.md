@@ -2,7 +2,7 @@
 
 ## 当前用途
 
-旧的日报生产、CSV 同步、校验和评分代码已删除。当前只保留新的表设计与填写口径，自动化按这两份规范从零重写：
+当前流程维护模型、发布方和渠道三张业务表。采集、核验、入库和飞书写回的入口见 [自动化运行指南](docs/automation.md)，建库使用 [SQLite 初始化脚本](sql/schema.sql)。字段和入库规则以以下两份规范为准。
 
 - [模型库设计](docs/spec/model-library.md)
 - [Agent 工作流程须知](docs/spec/agent-workflow.md)

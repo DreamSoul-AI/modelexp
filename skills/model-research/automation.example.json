@@ -1,0 +1,33 @@
+{
+  "lookback_days": 7,
+  "sources": [
+    {
+      "id": "qwen-huggingface",
+      "type": "huggingface",
+      "channel": "Hugging Face",
+      "author": "Qwen",
+      "publisher": {"name": "Alibaba Cloud", "url": "https://www.alibabacloud.com"},
+      "accept_native": true,
+      "limit": 30
+    },
+    {
+      "id": "qwen3-github",
+      "type": "github_releases",
+      "channel": "GitHub",
+      "repo": "QwenLM/Qwen3",
+      "limit": 15
+    },
+    {
+      "id": "arxiv-computation-language",
+      "type": "rss",
+      "channel": "arXiv",
+      "url": "https://rss.arxiv.org/rss/cs.CL",
+      "keywords": ["open weights", "open-weight", "open-source model", "we release"],
+      "limit": 25
+    }
+  ],
+  "discovery": {
+    "github_queries": ["topic:model-zoo archived:false fork:false stars:>20"],
+    "limit": 10
+  }
+}

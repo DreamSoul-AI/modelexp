@@ -1,7 +1,9 @@
 # modelexp
 
-按新的模型库设计，从零重写模型资料的采集与写回。旧的日报生产、CSV 同步、校验和评分维护已移除。
+维护模型、发布方和调研渠道。支持从公开渠道采集模型线索、发现新渠道、写入本地 SQLite，并预览或写回飞书多维表格。
 
+- [模型调研库自动化运行指南](docs/automation.md)
+- [初始化本地 SQLite 数据库](docs/sqlite.md)
 - [模型库设计](docs/spec/model-library.md)
 - [Agent 工作流程须知](docs/spec/agent-workflow.md)
 - [文档导航](docs/README.md)
