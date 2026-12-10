@@ -1,6 +1,6 @@
 # 模型调研库自动化运行指南
 
-每轮从 SQLite 渠道表读取全部登记渠道，采集新模型线索，再把有来源依据的结果写入本地 SQLite 和飞书。采集配置可以补充官方 API、发布账号、仓库、订阅和新渠道发现规则。 [模型库设计](spec/model-library.md) · [Agent 工作流程须知](spec/agent-workflow.md)
+每轮从 SQLite 渠道表读取全部登记渠道，采集模型线索，再把有来源依据的结果写入本地 SQLite 和飞书。采集配置可以补充官方 API、发布账号、仓库和订阅。扩展渠道时，Agent 依据已有覆盖情况搜索公开网页并核验候选。 [模型库设计](spec/model-library.md) · [Agent 工作流程须知](spec/agent-workflow.md)
 
 ```mermaid
 flowchart LR
@@ -38,7 +38,7 @@ python scripts/model_research_automation.py --db $db --output-dir $runs collect
 
 ### 采集、入库和写回
 
-`run` 扫描渠道表并合并已达到入库规则的模型。`--config` 可以补充更精确的采集范围和新渠道搜索规则。提供 `--base` 时，它还会读取飞书生成差异预览。对已获准自动写回的数据库与 Base，增加 `--publish`。写回复用现有同步基线，跳过有冲突的字段。发现记录身份冲突或本轮批次之外的新增、更新时，保留预览供核对。 [自动化入口](../scripts/model_research_automation.py) · [同步规则](sqlite.md#预览并写回飞书)
+`run` 扫描渠道表并合并已达到入库规则的模型。`--config` 可以补充更精确的采集范围。提供 `--base` 时，它还会读取飞书生成差异预览。对已获准自动写回的数据库与 Base，增加 `--publish`。写回复用现有同步基线，跳过有冲突的字段。发现记录身份冲突或本轮批次之外的新增、更新时，保留预览供核对。 [自动化入口](../scripts/model_research_automation.py) · [同步规则](sqlite.md#预览并写回飞书)
 
 ```powershell
 python scripts/model_research_automation.py --db $db --output-dir $runs run --config $config --base $base
@@ -48,9 +48,9 @@ python scripts/model_research_automation.py --db $db --output-dir $runs run --co
 ### Agent 核对模型和新渠道
 
 1. 让 Agent 读取 [model-research Skill](../skills/model-research/SKILL.md)，运行 `collect` 并打开 `collection.json`
-2. Agent 核对 `model_leads` 的模型身份、版本与直接上游。检查 `channel_coverage` 和错误明细，对入口受限、没有可用线索或需要更深覆盖的渠道，寻找公开栏目或 API。另从 `channel_candidates` 核实新的可持续采集入口
-3. 将已核验内容按下方格式保存为 `reviewed.json`。用 `run --collection` 重用采集结果并合并核验批次。需要对正式批次先做本地检查时，可以用 `ingest --dry-run`
-4. 新渠道随批次入库并参与飞书同步，下一轮自动读取它的登记链接。有稳定公开 API 或 feed 时，可用个人采集配置补充入口
+2. Agent 核对 `model_leads` 的模型身份、版本与直接上游。用 `channel_target_coverage` 查看各类对象有多少及哪些登记渠道，再用 `channel_coverage`、错误明细和入口实际内容核对覆盖。需要扩展时，按 [渠道扩展与复查](spec/agent-workflow.md#三渠道扩展与复查) 围绕一个明确缺口用网页搜索找候选，打开候选入口查覆盖、更新与重复情况
+3. 将已核验内容按下方格式保存为 `reviewed.json`，确认的新渠道写入 `channels`。用 `run --collection` 重用采集结果并合并核验批次。需要对正式批次先做本地检查时，可以用 `ingest --dry-run`
+4. 新渠道入库后可随批次同步飞书，下一轮自动读取其登记链接。有稳定公开 API 或 feed 时，可用个人采集配置补充入口
 
 ```powershell
 $collection = '<本轮 collection.json 的路径>'
@@ -63,7 +63,7 @@ python scripts/model_research_automation.py --db $db --output-dir $runs run --co
 
 ### 定时运行
 
-在 Windows 任务计划程序中，可将上面的 `run` 命令设为定时动作。**程序**填写实际 `python.exe` 路径，**起始于**填写仓库根目录，**参数**填写脚本路径和选项。使用已登录飞书的 Windows 用户，设置“请勿启动新实例”以避免重叠运行。先核对一次任务的 `summary.json` 和 `sync-preview.json`，再根据授权开启 `--publish`。需要开放网页搜索和线索核对时，由能访问网页的 Agent 运行上一节步骤。
+在 Windows 任务计划程序中，可将上面的 `run` 命令设为定时动作。**程序**填写实际 `python.exe` 路径，**起始于**填写仓库根目录，**参数**填写脚本路径和选项。使用已登录飞书的 Windows 用户，设置“请勿启动新实例”以避免重叠运行。先核对一次任务的 `summary.json` 和 `sync-preview.json`，再根据授权开启 `--publish`。定时运行 Python 会采集已登记的渠道。需要扩展渠道时，由能访问网页的 Agent 执行上一节的搜索与核验步骤。
 
 ## 渠道配置
 
@@ -75,9 +75,8 @@ python scripts/model_research_automation.py --db $db --output-dir $runs run --co
 | `github_releases` | 指定 `repo`，格式为 `owner/repo`。公开正式 Release 作为线索，待核对标签是否代表模型版本 |
 | `arxiv` | 指定 `query`，从论文 API 获取线索，供 Agent 查找模型发布入口 |
 | `rss` | 指定公开 HTTPS feed 的 `url`。支持 RSS 2.0 和 Atom，可以用 `keywords` 按标题和摘要筛选。订阅项保留为线索 |
-| `discovery.github_queries` | 搜索候选模型目录或渠道仓库，排除 fork、归档仓库和已登记的同链接渠道 |
 
-示例额外配置 Qwen、GitHub Releases 和 arXiv RSS。ModelScope、Artificial Analysis、OpenCompass 等其它渠道随渠道表扫描。`lookback_days` 限制有日期的 API 或 feed 条目，每源 `limit` 限制专用采集器的单轮结果。登记入口和渠道发现的 `has_more` 表示当前上限之外还有线索。 [配置示例](../skills/model-research/automation.example.json) · [模型卡元数据](https://huggingface.co/docs/hub/main/model-cards) · [GitHub Releases](https://docs.github.com/en/rest/releases/releases#list-releases) · [GitHub 搜索](https://docs.github.com/en/rest/search/search#search-repositories) · [arXiv API](https://info.arxiv.org/help/api/user-manual.html)
+示例额外配置 Qwen、GitHub Releases 和 arXiv RSS。ModelScope、Artificial Analysis、OpenCompass 等其它渠道随渠道表扫描。`lookback_days` 限制有日期的 API 或 feed 条目，每源 `limit` 限制专用采集器的单轮结果。登记入口的 `has_more` 表示当前上限之外还有线索。旧配置中的 `discovery` 现已停用，脚本会提示并继续扫描已有渠道。 [配置示例](../skills/model-research/automation.example.json) · [模型卡元数据](https://huggingface.co/docs/hub/main/model-cards) · [GitHub Releases](https://docs.github.com/en/rest/releases/releases#list-releases) · [arXiv API](https://info.arxiv.org/help/api/user-manual.html)
 
 ## 核验批次格式
 
@@ -113,7 +112,7 @@ python scripts/model_research_automation.py --db $db --output-dir $runs run --co
 | 产物 | 核对内容 |
 | --- | --- |
 | `summary.json` | 时间、状态、渠道扫描计数、来源错误和待处理线索数 |
-| `collection.json` | 结构化批次、模型线索、候选渠道和 `channel_coverage`。每个登记渠道都有一条记录 |
+| `collection.json` | 结构化批次、模型线索、按采集对象汇总的 `channel_target_coverage`，以及逐条登记渠道的 `channel_coverage` |
 | `reviewed-batch.json` | 本轮核验批次，供追溯和重跑 |
 | `ingestion.json` | 新增、补全、关联数和未覆盖的冲突或上游缺失 |
 | `sync-preview.json`、`sync-result.json` | 飞书写回计划及回读验证结果 |

@@ -343,23 +343,6 @@ def registered_page(url, channel, limit, cutoff, get):
     return list(leads.values())[:limit], len(leads) > limit, url
 
 
-def discover_channels(query, limit, known_urls, get):
-    params = {'q': query, 'sort': 'updated', 'order': 'desc', 'per_page': limit}
-    result = json.loads(get('https://api.github.com/search/repositories?' + urlencode(params)))
-    if result.get('incomplete_results'):
-        raise ValueError('GitHub 渠道搜索返回不完整结果。')
-    candidates = []
-    for repo in result['items']:
-        url = https_url(repo['html_url'])
-        key = channel_url(url)
-        if key in known_urls or repo.get('fork') or repo.get('archived'):
-            continue
-        known_urls.add(key)
-        candidates.append({'name': repo['full_name'], 'url': url, 'source_url': url,
-                           'description': repo.get('description'), 'query': query})
-    return {'candidates': candidates, 'has_more': result.get('total_count', 0) > limit}
-
-
 COLLECTORS = {'huggingface': hugging_face, 'github_releases': github_releases, 'arxiv': feed, 'rss': feed}
 
 
@@ -422,19 +405,14 @@ def collect(config, channels, get=fetch, now=None):
     now = now or datetime.now(timezone.utc)
     default_days = bounded_int(config.get('lookback_days', 7), 'lookback_days', 365)
     default_limit = bounded_int(config.get('channel_lead_limit', 15), 'channel_lead_limit', 99)
-    result = {'batch': {'models': []}, 'model_leads': [], 'channel_candidates': [],
-              'sources': [], 'errors': [], 'channel_coverage': []}
-    known_urls = {channel_url(url) for url in channels.values()}
+    result = {'batch': {'models': []}, 'model_leads': [], 'sources': [], 'errors': [],
+              'channel_coverage': [], 'notices': []}
     grouped = {channel: [] for channel in channels}
     sources = config.get('sources', [])
-    discovery = config.get('discovery', {})
     if not isinstance(sources, list) or any(not isinstance(source, dict) for source in sources):
         raise ValueError('sources 应为采集配置对象组成的数组。')
-    if not isinstance(discovery, dict):
-        raise ValueError('discovery 应为配置对象。')
-    queries = discovery.get('github_queries', [])
-    if not isinstance(queries, list) or any(not isinstance(query, str) or not query.strip() for query in queries):
-        raise ValueError('discovery.github_queries 应为非空文本组成的数组。')
+    if 'discovery' in config:
+        result['notices'].append('旧 discovery 配置已停用。Agent 按渠道覆盖缺口搜索公开入口。')
     for index, source in enumerate(sources, 1):
         channel = source.get('channel')
         source_id = source.get('id') or channel or f'sources[{index}]'
@@ -452,13 +430,4 @@ def collect(config, channels, get=fetch, now=None):
             result['sources'].extend(reports)
             result['errors'].extend(errors)
             result['channel_coverage'].append(coverage)
-    for query in queries:
-        try:
-            limit = bounded_int(discovery.get('limit', 10), 'discovery.limit', 100)
-            found = discover_channels(query, limit, known_urls, get)
-            result['channel_candidates'].extend(found['candidates'])
-            result['sources'].append({'id': query, 'channel_candidates': len(found['candidates']),
-                                      'has_more': found['has_more']})
-        except SOURCE_FAILURES as error:
-            result['errors'].append({'source': query, 'error': str(error)})
     return result

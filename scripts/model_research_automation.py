@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from feishu_base import FeishuBase
 import model_research_sync as sync
-from research_ingest import ingest
+from research_ingest import VOCABULARY, ingest
 from research_sources import collect
 
 
@@ -32,7 +32,30 @@ def save(directory, filename, value):
 
 def local_channels(db_path):
     with closing(sync.open_database(db_path, 'ro')) as db:
-        return dict(db.execute('SELECT name, url FROM channels ORDER BY name'))
+        rows = db.execute('SELECT name, url, channel_types, collection_targets FROM channels ORDER BY name')
+        return {
+            row['name']: {
+                'url': row['url'],
+                'channel_types': sync.strings(json.loads(row['channel_types'] or '[]')),
+                'collection_targets': sync.strings(json.loads(row['collection_targets'] or '[]')),
+            }
+            for row in rows
+        }
+
+
+def collect_library(config, db_path):
+    channels = local_channels(db_path)
+    collection = collect(config, {name: channel['url'] for name, channel in channels.items()})
+    target_coverage = {target: [] for target in sorted(VOCABULARY['collection_targets'])}
+    for coverage in collection['channel_coverage']:
+        name = coverage['channel']
+        channel = channels[name]
+        coverage['channel_types'] = channel['channel_types']
+        coverage['collection_targets'] = channel['collection_targets']
+        for target in channel['collection_targets']:
+            target_coverage.setdefault(target, []).append(name)
+    collection['channel_target_coverage'] = target_coverage
+    return collection
 
 
 def publishable_keys(*batches):
@@ -80,12 +103,16 @@ def run(args, db_path, directory, summary):
             collection = read_object(previous)
         else:
             config = read_object(args.config) if args.config else {}
-            collection = collect(config, local_channels(db_path))
+            collection = collect_library(config, db_path)
         save(directory, 'collection.json', collection)
         automatic = collection['batch']
         summary.update(collection_errors=collection['errors'],
                        truncated_sources=[source['id'] for source in collection['sources'] if source.get('truncated')],
-                       model_leads=len(collection['model_leads']), channel_candidates=len(collection['channel_candidates']))
+                       model_leads=len(collection['model_leads']))
+        if 'channel_target_coverage' in collection:
+            summary['channels_by_target'] = {target: len(names) for target, names in collection['channel_target_coverage'].items()}
+        if collection.get('notices'):
+            summary['notices'] = collection['notices']
         if 'channel_coverage' in collection:
             summary['channels'] = dict.fromkeys(('scanned', 'partial', 'failed'), 0)
             for channel in collection['channel_coverage']:
